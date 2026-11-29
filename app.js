@@ -85,15 +85,44 @@ function autoMap(dataset) {
   });
 }
 
-async function loadScript(url, ready) {
-  if (ready()) return;
-  await new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = url;
-    script.onload = resolve;
-    script.onerror = () => reject(new Error('No se pudo cargar la biblioteca necesaria para este formato.'));
-    document.head.append(script);
-  });
+const SHEETJS_VERSION = '0.20.3';
+const PDFJS_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/legacy/build/';
+const LIBRARY_LOAD_ERROR = 'No se pudo cargar la biblioteca necesaria para este formato.';
+let sheetJsLoad;
+let pdfJsLoad;
+
+function loadSheetJs() {
+  if (!sheetJsLoad) {
+    sheetJsLoad = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = `https://cdn.sheetjs.com/xlsx-${SHEETJS_VERSION}/package/dist/xlsx.full.min.js`;
+      script.crossOrigin = 'anonymous';
+      script.integrity = 'sha384-EnyY0/GSHQGSxSgMwaIPzSESbqoOLSexfnSMN2AP+39Ckmn92stwABZynq1JyzdT';
+      script.onload = () => {
+        if (window.XLSX?.version === SHEETJS_VERSION) resolve(window.XLSX);
+        else reject(new Error(LIBRARY_LOAD_ERROR));
+      };
+      script.onerror = () => reject(new Error(LIBRARY_LOAD_ERROR));
+      document.head.append(script);
+    }).catch((error) => {
+      sheetJsLoad = undefined;
+      throw error;
+    });
+  }
+  return sheetJsLoad;
+}
+
+function loadPdfJs() {
+  if (!pdfJsLoad) {
+    pdfJsLoad = import(`${PDFJS_BASE}pdf.min.mjs`).then((pdfjs) => {
+      pdfjs.GlobalWorkerOptions.workerSrc = `${PDFJS_BASE}pdf.worker.min.mjs`;
+      return pdfjs;
+    }).catch((error) => {
+      pdfJsLoad = undefined;
+      throw new Error(LIBRARY_LOAD_ERROR, { cause: error });
+    });
+  }
+  return pdfJsLoad;
 }
 
 function pdfLineCells(items) {
@@ -133,7 +162,7 @@ async function extractPdfMatrix(pdf) {
   const lines = [];
   for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
     const page = await pdf.getPage(pageNumber);
-    const content = await page.getTextContent({ normalizeWhitespace: true });
+    const content = await page.getTextContent();
     lines.push(...groupPdfLines(content.items, pageNumber));
   }
   if (!lines.length) throw new Error('El PDF no contiene texto seleccionable. Aplica OCR al documento y vuelve a intentarlo.');
@@ -176,7 +205,7 @@ async function readFile(file) {
     return [matrixToDataset(parseCSV(await file.text(), extension === 'tsv' ? '\t' : undefined), file.name, file)];
   }
   if (['xlsx', 'xls'].includes(extension)) {
-    await loadScript('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js', () => Boolean(window.XLSX));
+    const XLSX = await loadSheetJs();
     const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
     return workbook.SheetNames.map((sheetName) => matrixToDataset(
       XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, defval: '', raw: false }),
@@ -185,11 +214,15 @@ async function readFile(file) {
     ));
   }
   if (extension === 'pdf') {
-    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js', () => Boolean(window.pdfjsLib));
-    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-    const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
-    const extracted = await extractPdfMatrix(pdf);
-    return [matrixToDataset(extracted.matrix, file.name, file, { pdfMode: extracted.mode, pdfPages: pdf.numPages })];
+    const pdfjs = await loadPdfJs();
+    const task = pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) });
+    try {
+      const pdf = await task.promise;
+      const extracted = await extractPdfMatrix(pdf);
+      return [matrixToDataset(extracted.matrix, file.name, file, { pdfMode: extracted.mode, pdfPages: pdf.numPages })];
+    } finally {
+      await task.destroy();
+    }
   }
   throw new Error('Formato no compatible.');
 }
@@ -575,7 +608,7 @@ function download(blob, filename) {
 }
 
 async function exportExcel() {
-  await loadScript('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js', () => Boolean(window.XLSX));
+  const XLSX = await loadSheetJs();
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(consolidatedRows()), 'Consolidado');
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(state.records.map((record) => ({ archivo: record.source, fila: record.rowNumber, ...record.values }))), 'Registros originales');
