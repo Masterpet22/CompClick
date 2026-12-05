@@ -456,15 +456,24 @@ function groupRecords() {
   state.groups = [...components.entries()].map(([root, indices], groupIndex) => {
     const records = indices.map((index) => state.records[index]);
     const edges = edgesByRoot.get(root) || [];
-    const canonical = Object.fromEntries(STANDARD_FIELDS.map((field) => [field.key, records.find((record) => String(record.values[field.key]).trim())?.values[field.key] || '']));
+    const distinctIds = new Map();
+    // A missing ID can link records indirectly, so inspect the whole group.
+    for (const { values } of records) {
+      const id = normalizedField(values.id, 'id');
+      if (id && !distinctIds.has(id)) distinctIds.set(id, values.id);
+    }
+    const conflictingIds = distinctIds.size > 1 ? [...distinctIds.values()] : [];
+    const canonical = Object.fromEntries(STANDARD_FIELDS.map((field) => [
+      field.key, conflictingIds.length ? '' : records.find((record) => String(record.values[field.key]).trim())?.values[field.key] || ''
+    ]));
     let status = 'Diferente';
     if (records.length > 1) {
-      if (edges.some((edge) => edge.conflict)) status = 'Conflicto';
+      if (conflictingIds.length || edges.some((edge) => edge.conflict)) status = 'Conflicto';
       else if (edges.length && edges.every((edge) => edge.score >= .9)) status = 'Exacto';
       else status = 'Posible';
     }
     const averageScore = edges.length ? edges.reduce((sum, edge) => sum + edge.score, 0) / edges.length : 0;
-    return { id: crypto.randomUUID(), key: preferred ? canonical[preferred] : canonical.id || canonical.email || '', records, canonical, status, confidence: averageScore, sources: [...new Set(records.map((record) => record.source))], number: groupIndex + 1 };
+    return { id: crypto.randomUUID(), key: preferred ? canonical[preferred] : canonical.id || canonical.email || '', records, canonical, conflictingIds, status, confidence: averageScore, sources: [...new Set(records.map((record) => record.source))], number: groupIndex + 1 };
   });
 }
 
@@ -514,7 +523,10 @@ function filteredGroups() {
   return state.groups.filter((group) =>
     (state.filter === 'all' || group.status === state.filter)
     && (!state.sourceFilter || group.records.some((record) => record.sourceId === state.sourceFilter))
-    && (!needle || normalize(Object.values(group.canonical).join(' ') + group.sources.join(' ')).includes(needle))
+    && (!needle || normalize([
+      ...Object.values(group.canonical), ...group.sources,
+      ...(group.conflictingIds.length ? group.records.flatMap((record) => Object.values(record.values)) : [])
+    ].join(' ')).includes(needle))
   );
 }
 
@@ -530,7 +542,7 @@ function renderResults() {
   $('filterButton').disabled = !state.groups.length;
   $('exportCsv').disabled = !state.groups.length;
   $('exportXlsx').disabled = !state.groups.length;
-  $('exportSummary').textContent = state.groups.length ? `${formatNumber(state.records.length)} registros quedaron organizados en ${formatNumber(state.groups.length)} grupos. Puedes exportar el consolidado completo.` : 'Ejecuta una comparación para habilitar las descargas.';
+  $('exportSummary').textContent = state.groups.length ? `${formatNumber(state.records.length)} registros quedaron organizados en ${formatNumber(state.groups.length)} grupos. Los grupos con ID en conflicto se exportan sin fusionar.` : 'Ejecuta una comparación para habilitar las descargas.';
   if (!state.groups.length) {
     $('filterPopover').hidden = true;
     $('filterButton').setAttribute('aria-expanded', 'false');
@@ -544,7 +556,7 @@ function renderResults() {
   if (!visible.length) {
     $('resultsBody').innerHTML = `<tr class="empty-row"><td colspan="8"><svg aria-hidden="true"><use href="#i-compare"></use></svg><strong>${state.groups.length ? 'No hay coincidencias con este filtro' : 'Los resultados aparecerán aquí'}</strong><span>${state.groups.length ? 'Prueba otra búsqueda o categoría.' : 'Agrega tus archivos, revisa el mapeo y ejecuta la comparación.'}</span></td></tr>`;
   } else {
-    $('resultsBody').innerHTML = visible.map((group) => `<tr data-group="${group.id}" class="${state.selected === group.id ? 'selected' : ''}"><td><span class="status-chip ${group.status}">${group.status}</span></td><td>${escapeHtml(group.canonical.id || '—')}</td><td>${escapeHtml(group.canonical.name || '—')}</td><td>${escapeHtml(group.canonical.email || '—')}</td><td>${escapeHtml(group.canonical.phone || '—')}</td><td>${escapeHtml(group.canonical.city || '—')}</td><td><span class="source-dots">${group.sources.slice(0, 3).map((source, index) => `<span class="source-dot" title="${escapeHtml(source)}">${index + 1}</span>`).join('')}</span></td><td><button class="row-action" type="button" aria-label="Ver detalle">•••</button></td></tr>`).join('');
+    $('resultsBody').innerHTML = visible.map((group) => `<tr data-group="${group.id}" class="${state.selected === group.id ? 'selected' : ''}"><td><span class="status-chip ${group.status}">${group.status}</span></td><td>${escapeHtml(group.conflictingIds.join(' / ') || group.canonical.id || '—')}</td><td>${escapeHtml(group.canonical.name || '—')}</td><td>${escapeHtml(group.canonical.email || '—')}</td><td>${escapeHtml(group.canonical.phone || '—')}</td><td>${escapeHtml(group.canonical.city || '—')}</td><td><span class="source-dots">${group.sources.slice(0, 3).map((source, index) => `<span class="source-dot" title="${escapeHtml(source)}">${index + 1}</span>`).join('')}</span></td><td><button class="row-action" type="button" aria-label="Ver detalle">•••</button></td></tr>`).join('');
     $('resultsBody').querySelectorAll('[data-group]').forEach((row) => row.addEventListener('click', () => {
       state.selected = row.dataset.group; renderResults();
     }));
@@ -569,28 +581,31 @@ function renderDetail() {
     $('detailContent').innerHTML = `<div class="detail-summary"><div><h3>Resumen del análisis</h3><small>Trazabilidad de esta agrupación durante la sesión actual</small></div></div><article class="history-card"><div><span>Procesado</span><b>${state.lastRun ? state.lastRun.toLocaleString('es') : '—'}</b></div><div><span>Identificador preferido</span><b>${escapeHtml(fieldByKey($('primaryKey').value)?.label || 'Automático')}</b></div><div><span>Campos comparados</span><b>${escapeHtml(fields)}</b></div><div><span>Confianza media</span><b>${group.records.length > 1 ? `${Math.round(group.confidence * 100)} %` : 'Sin relación detectada'}</b></div><div><span>Fuentes vinculadas</span><b>${escapeHtml(group.sources.join(' · '))}</b></div><div><span>Resultado</span><b>${group.status}</b></div></article>`;
     return;
   }
-  const title = state.detailView === 'individual' ? 'Registros individuales' : `${escapeHtml(group.canonical.id || 'Sin ID')} – ${escapeHtml(group.canonical.name || 'Sin nombre')}`;
+  const title = group.conflictingIds.length ? 'IDs distintos: revisar sin fusionar' : state.detailView === 'individual' ? 'Registros individuales' : `${escapeHtml(group.canonical.id || 'Sin ID')} – ${escapeHtml(group.canonical.name || 'Sin nombre')}`;
   $('detailContent').innerHTML = `<div class="detail-summary"><div><h3><span class="status-chip ${group.status}">${group.status}</span> ${title}</h3><small>${group.records.length} ${group.records.length === 1 ? 'registro' : 'registros'} en este grupo</small></div></div>${group.records.map((record) => {
     const type = ['xlsx', 'xls'].includes(record.extension) ? 'XLS' : record.extension.toUpperCase();
     const iconClass = record.extension === 'pdf' ? 'pdf' : ['csv', 'tsv'].includes(record.extension) ? 'csv' : record.extension === 'txt' ? 'txt' : '';
-    const visibleFields = state.detailView === 'individual' ? STANDARD_FIELDS : STANDARD_FIELDS.filter((field) => ['name', 'email', 'phone', 'address'].includes(field.key));
+    const visibleFields = state.detailView === 'individual' || group.conflictingIds.length ? STANDARD_FIELDS : STANDARD_FIELDS.filter((field) => ['name', 'email', 'phone', 'address'].includes(field.key));
     return `<article class="detail-source"><span class="file-icon ${iconClass}">${type}</span><strong title="${escapeHtml(record.source)}">${escapeHtml(record.source)}</strong><div class="detail-fields">${visibleFields.map((field) => `<span>${field.label}</span><b>${escapeHtml(record.values[field.key] || '—')}</b>`).join('')}</div></article>`;
   }).join('')}`;
 }
 
 function consolidatedRows() {
-  return state.groups.map((group) => ({
-    estado: group.status,
-    id_cliente: group.canonical.id,
-    nombre: group.canonical.name,
-    email: group.canonical.email,
-    telefono: group.canonical.phone,
-    direccion: group.canonical.address,
-    ciudad: group.canonical.city,
-    fecha_registro: group.canonical.date,
-    fuentes: group.sources.join(' / '),
-    registros_agrupados: group.records.length
-  }));
+  const toRow = (estado, values, fuentes, count) => ({
+    estado,
+    id_cliente: values.id,
+    nombre: values.name,
+    email: values.email,
+    telefono: values.phone,
+    direccion: values.address,
+    ciudad: values.city,
+    fecha_registro: values.date,
+    fuentes,
+    registros_agrupados: count
+  });
+  return state.groups.flatMap((group) => group.conflictingIds.length
+    ? group.records.map((record) => toRow(group.status, record.values, record.source, 1))
+    : [toRow(group.status, group.canonical, group.sources.join(' / '), group.records.length)]);
 }
 
 function csvText(rows) {
